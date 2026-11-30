@@ -1,13 +1,10 @@
+import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
-
-type Mode = 'off' | 'next' | 'always'
-
-const PREFIX = /^\s*dump\s*:\s*/i
 
 const USER_ORIGINS = ['composer', 'sdk', 'bridge', 'unclassified']
 
-const statusFor = (mode: Mode) =>
-  mode === 'off' ? undefined : mode === 'always' ? 'brain-dump: always' : 'brain-dump: armed'
+// True while the next message is to be treated as a brain dump. Sending that message turns it off again.
+const isArmed = atom({ plugin: 'brain-dump', key: 'isArmed' } as const, false)
 
 const wrap = (raw: string) => `You are a prompt-engineering partner. The text in <brain_dump> is a raw voice transcript, so expect filler words, false starts, repetition, mis-heard words and jumping between topics. Do NOT carry out the task yet. Work in three phases.
 
@@ -36,7 +33,6 @@ ${raw.trim()}
 </brain_dump>`
 
 export const register: Register = on => {
-  let mode: Mode = 'off'
   let isRegistered = false
 
   on('session.start', async ($, e, next) => {
@@ -44,7 +40,7 @@ export const register: Register = on => {
       isRegistered = true
       await $.command.register({
         name: 'dump',
-        description: 'Brain dump mode: clarify, then rewrite as a structured prompt',
+        description: 'Turn brain dump on or off for your next message',
         argumentHint: '[on | off]',
       })
     }
@@ -52,66 +48,62 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // A mod enabled mid-session never sees session.start, so register on first draw too.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    // A mod enabled mid-session never sees session.start, so register on first draw too.
     if (!isRegistered) {
       isRegistered = true
       await $.command.register({
         name: 'dump',
-        description: 'Brain dump mode: clarify, then rewrite as a structured prompt',
+        description: 'Turn brain dump on or off for your next message',
         argumentHint: '[on | off]',
       })
     }
 
-    return next(e)
+    if (e.props.hasSurvey) {
+      return next(e)
+    }
+
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const armed = await read($, isArmed)
+
+    return (
+      <Box gap={1}>
+        <Button
+          key="toggle"
+          hotkey="b"
+          label={armed ? 'Brain dump: on' : 'Brain dump: off'}
+          variant={armed ? 'primary' : 'secondary'}
+          onPress={() => update($, isArmed, current => !current)}
+        />
+        {armed && <Text dimColor>for your next message only</Text>}
+      </Box>
+    )
   })
 
   on('command.run', { command: 'dump' }, async ($, e) => {
     const arg = e.args.trim()
 
-    if (arg === 'off') {
-      mode = 'off'
-      $.ui.status(statusFor(mode))
-
-      return { text: 'Brain dump mode off.' }
+    if (arg !== '' && arg !== 'on' && arg !== 'off') {
+      return { text: 'Use /dump, /dump on or /dump off, or press the Brain dump button. Then send your message.' }
     }
 
-    if (arg === 'on' || arg === 'always') {
-      mode = 'always'
-      $.ui.status(statusFor(mode))
+    const armed = arg === '' ? !(await read($, isArmed)) : arg === 'on'
+    await update($, isArmed, () => armed)
 
-      return { text: 'Brain dump mode on: every prompt is clarified and rewritten. /dump off to stop.' }
-    }
-
-    if (arg === '') {
-      mode = 'next'
-      $.ui.status(statusFor(mode))
-
-      return { text: 'Armed: your next prompt (dictate it now) is treated as a brain dump.' }
-    }
-
-    return { text: 'To dump in one message, start it with "dump:". Or run /dump, then send your message.' }
+    return { text: armed ? 'Brain dump on for your next message.' : 'Brain dump off.' }
   })
 
   on('prompt.submit', async ($, e, next) => {
     // The desktop app delivers the person's text as sdk, bridge or unclassified, not only composer.
     const kind = e.origin?.kind
     const isUser = kind === undefined || USER_ORIGINS.includes(kind)
-    if (e.command || e.isMeta || !isUser) {
+
+    if (e.command || e.isMeta || !isUser || !(await read($, isArmed))) {
       return next(e)
     }
 
-    const hasPrefix = PREFIX.test(e.text)
-    if (mode === 'off' && !hasPrefix) {
-      return next(e)
-    }
+    await update($, isArmed, () => false)
 
-    const raw = e.text.replace(PREFIX, '')
-    if (mode === 'next') {
-      mode = 'off'
-      $.ui.status(statusFor(mode))
-    }
-
-    return next({ ...e, text: wrap(raw) })
+    return next({ ...e, text: wrap(e.text) })
   })
 }
